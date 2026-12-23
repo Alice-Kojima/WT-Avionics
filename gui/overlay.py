@@ -44,6 +44,11 @@ class OverlayWidget(QWidget):
     MAX_SCALE = 150
     DEFAULT_SCALE = 100
 
+    # Dynamic ROI probe settings for collapsed/expanded weapon bar detection
+    ROI_PROBE_MIN_CYCLES = 2
+    ROI_PROBE_TIMEOUT_SEC = 0.35
+    ROI_PROBE_COOLDOWN_SEC = 1.0
+
     def __init__(self) -> None:
         super().__init__()
         self.user32 = ctypes.windll.user32
@@ -86,9 +91,16 @@ class OverlayWidget(QWidget):
         self.active_logic = self.aam_logic
         self.last_ocr_text = ""
 
+        # Dynamic ROI auto-switch state
+        self.roi_probe_pending = False
+        self.roi_probe_sent = False
+        self.roi_probe_start_time = 0.0
+        self.roi_probe_cycles = 0
+        self.roi_probe_cooldown_until = 0.0
+
         # Screen OCR reader
         self.screen_reader = ScreenReader()
-        self.screen_reader.text_read.connect(self._on_seeker_text_received)
+        self.screen_reader.ocr_result.connect(self._on_ocr_result)
         self.screen_reader.start()
 
         self.seeker_ui_state = {
@@ -266,11 +278,94 @@ class OverlayWidget(QWidget):
 
         return {}
 
-    @Slot(str)
-    def _on_seeker_text_received(self, text: str) -> None:
-        """Receive OCR text and route it to the active weapon logic."""
-        self.last_ocr_text = text
-        self.active_logic.update_ocr_text(text)
+    def _needs_ocr_roi_check(self) -> bool:
+        """Check whether the active weapon logic is waiting for initial OCR text."""
+        checker = getattr(self.active_logic, "needs_ocr_roi_check", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _is_valid_seeker_text(self, text: str) -> bool:
+        """Validate OCR text against the active weapon logic's known seeker tokens."""
+        validator = getattr(self.active_logic, "is_valid_ocr_text", None)
+        return bool(validator(text)) if callable(validator) else False
+
+    def _start_roi_probe_watch(self, current_time: float) -> None:
+        """Begin watching OCR scans after weapon activation before probing opposite ROI."""
+        if current_time < self.roi_probe_cooldown_until:
+            return
+        self.roi_probe_pending = True
+        self.roi_probe_sent = False
+        self.roi_probe_start_time = current_time
+        self.roi_probe_cycles = 0
+
+    def _cancel_roi_probe_watch(self) -> None:
+        """Cancel any active watch or queued opposite-ROI probe."""
+        self.roi_probe_pending = False
+        self.roi_probe_sent = False
+        self.roi_probe_cycles = 0
+        self.screen_reader.cancel_probe()
+
+    @Slot(str, bool, bool, float)
+    def _on_ocr_result(
+        self,
+        text: str,
+        is_down_pos: bool,
+        is_probe: bool,
+        capture_time: float,
+    ) -> None:
+        """Route OCR results immediately into active logic and manage ROI switching."""
+        if is_probe:
+            if (
+                not self.roi_probe_pending
+                or capture_time < self.roi_probe_start_time
+            ):
+                return
+
+            if self._is_valid_seeker_text(text):
+                self.screen_reader.set_down_position(
+                    is_down_pos, seed_text=text
+                )
+                self.last_ocr_text = text
+                self.active_logic.update_ocr_text(text)
+                self.roi_probe_pending = False
+                self.roi_probe_sent = False
+                self.roi_probe_cycles = 0
+                self.roi_probe_cooldown_until = 0.0
+                print(
+                    "[INFO] [OVERLAY] Confirmed OCR ROI switch -> "
+                    f"down_position={is_down_pos}"
+                )
+            else:
+                self.roi_probe_pending = False
+                self.roi_probe_sent = False
+                self.roi_probe_cycles = 0
+                self.roi_probe_cooldown_until = (
+                    time.time() + self.ROI_PROBE_COOLDOWN_SEC
+                )
+            return
+
+        # Normal read: forward immediately on change so there is zero added latency
+        if text != self.last_ocr_text:
+            self.last_ocr_text = text
+            self.active_logic.update_ocr_text(text)
+
+        if (
+            self.roi_probe_pending
+            and capture_time >= self.roi_probe_start_time
+        ):
+            if (
+                not self._needs_ocr_roi_check()
+                or self._is_valid_seeker_text(text)
+            ):
+                self._cancel_roi_probe_watch()
+            elif not self.roi_probe_sent:
+                self.roi_probe_cycles += 1
+                elapsed = time.time() - self.roi_probe_start_time
+                if (
+                    self.roi_probe_cycles >= self.ROI_PROBE_MIN_CYCLES
+                    and elapsed >= self.ROI_PROBE_TIMEOUT_SEC
+                ):
+                    self.roi_probe_sent = True
+                    self.screen_reader.request_probe()
 
     @Slot(dict)
     def update_data(self, data: dict) -> None:
@@ -281,6 +376,7 @@ class OverlayWidget(QWidget):
                     self.signal_lost_time = time.time()
                 elif time.time() - self.signal_lost_time > 3.0:
                     self.server_active = False
+                    self._cancel_roi_probe_watch()
                     self.flaps_ui.hide()
             return
 
@@ -314,7 +410,7 @@ class OverlayWidget(QWidget):
         active_plane_id = data.get("type", "")
 
         if (
-                active_plane_id != self.current_plane_id or just_spawned
+            active_plane_id != self.current_plane_id or just_spawned
         ) and active_plane_id:
             self.current_plane_id = active_plane_id
             self.current_plane_tag = active_plane_id
@@ -325,6 +421,7 @@ class OverlayWidget(QWidget):
                 self.active_loadout, is_spawn=True
             )
 
+            self._cancel_roi_probe_watch()
             self.aam_logic.reset()
             self.agm_logic.reset()
             self.asm_logic.reset()
@@ -359,8 +456,8 @@ class OverlayWidget(QWidget):
                 )
 
         if (
-                hasattr(self, "current_plane_config")
-                and "flaps_config" in self.current_plane_config
+            hasattr(self, "current_plane_config")
+            and "flaps_config" in self.current_plane_config
         ):
             self.flaps_ui.update_data(
                 self.target_flaps,
@@ -370,10 +467,10 @@ class OverlayWidget(QWidget):
             self.flaps_ui.hide()
 
     def _safe_lerp(
-            self,
-            current: float | None,
-            target: float | None,
-            factor: float,
+        self,
+        current: float | None,
+        target: float | None,
+        factor: float,
     ) -> float | None:
         """Perform linear interpolation with None-safety for UI smoothing."""
         if target is None:
@@ -385,9 +482,9 @@ class OverlayWidget(QWidget):
     def _get_flap_vne(self) -> float | None:
         """Retrieve the Velocity Never Exceed for deployed flap stage."""
         if (
-                not hasattr(self, "cached_flap_stages")
-                or not self.cached_flap_stages
-                or self.target_flaps < 0.01
+            not hasattr(self, "cached_flap_stages")
+            or not self.cached_flap_stages
+            or self.target_flaps < 0.01
         ):
             return None
 
@@ -409,8 +506,8 @@ class OverlayWidget(QWidget):
         warnings = {"warning": None, "caution": None, "advisory": None}
 
         if (
-                getattr(self, "current_plane_config", None) is None
-                or self.target_airspeed is None
+            getattr(self, "current_plane_config", None) is None
+            or self.target_airspeed is None
         ):
             return warnings
 
@@ -425,10 +522,10 @@ class OverlayWidget(QWidget):
         if flap_limit and spd >= flap_limit and not self.is_flaps_broken:
             active_warnings.append("FLAP LIMIT")
         if (
-                gear_vne
-                and self.target_gear > 0.01
-                and spd >= gear_vne
-                and not self.is_gear_broken
+            gear_vne
+            and self.target_gear > 0.01
+            and spd >= gear_vne
+            and not self.is_gear_broken
         ):
             active_warnings.append("GEAR LIMIT")
 
@@ -441,18 +538,18 @@ class OverlayWidget(QWidget):
             if vne and vne * 0.90 <= spd < vne:
                 active_cautions.append("CHK SPD")
             if (
-                    flap_limit
-                    and flap_limit * 0.90 <= spd < flap_limit
-                    and not self.is_flaps_broken
-                    and "FLAP LIMIT" not in active_warnings
+                flap_limit
+                and flap_limit * 0.90 <= spd < flap_limit
+                and not self.is_flaps_broken
+                and "FLAP LIMIT" not in active_warnings
             ):
                 active_cautions.append("CHK FLAP")
             if (
-                    gear_vne
-                    and self.target_gear > 0.01
-                    and gear_vne * 0.90 <= spd < gear_vne
-                    and not self.is_gear_broken
-                    and "GEAR LIMIT" not in active_warnings
+                gear_vne
+                and self.target_gear > 0.01
+                and gear_vne * 0.90 <= spd < gear_vne
+                and not self.is_gear_broken
+                and "GEAR LIMIT" not in active_warnings
             ):
                 active_cautions.append("CHK GEAR")
 
@@ -463,8 +560,8 @@ class OverlayWidget(QWidget):
         active_advisories = []
         if self.target_gear > 0.01 and not self.is_gear_broken:
             if (
-                    "GEAR LIMIT" not in active_warnings
-                    and "CHK GEAR" not in active_cautions
+                "GEAR LIMIT" not in active_warnings
+                and "CHK GEAR" not in active_cautions
             ):
                 active_advisories.append("GEAR DOWN")
 
@@ -472,8 +569,8 @@ class OverlayWidget(QWidget):
         if isinstance(self.target_airbrake, bool):
             airbrake_active = self.target_airbrake
         elif (
-                isinstance(self.target_airbrake, (int, float))
-                and self.target_airbrake > 0.01
+            isinstance(self.target_airbrake, (int, float))
+            and self.target_airbrake > 0.01
         ):
             airbrake_active = True
 
@@ -506,10 +603,15 @@ class OverlayWidget(QWidget):
         if fire_pressed and not self.prev_fire_state:
             self.active_logic.on_fire_press(current_time)
             self.active_logic.update_ocr_text(self.last_ocr_text)
+            if self._needs_ocr_roi_check():
+                self._start_roi_probe_watch(current_time)
+            else:
+                self._cancel_roi_probe_watch()
 
         self.prev_fire_state = fire_pressed
 
         if self.weapon_manager.cycle_flag:
+            self._cancel_roi_probe_watch()
             self.aam_logic.reset()
             self.agm_logic.reset()
             self.asm_logic.reset()
@@ -521,6 +623,7 @@ class OverlayWidget(QWidget):
         current_weapon = self.weapon_manager.get_selected_weapon()
 
         if current_weapon != getattr(self, "last_selected_weapon", None):
+            self._cancel_roi_probe_watch()
             self.aam_logic.reset()
             self.agm_logic.reset()
             self.asm_logic.reset()
@@ -554,6 +657,7 @@ class OverlayWidget(QWidget):
         self.seeker_ui_state = seeker_state
 
         if seeker_state.get("fired"):
+            self._cancel_roi_probe_watch()
             self.weapon_manager.fire_current_weapon()
             self.active_logic.reset()
 
@@ -581,7 +685,7 @@ class OverlayWidget(QWidget):
                         exe_path = ctypes.create_unicode_buffer(260)
                         size = ctypes.c_ulong(260)
                         if kernel32.QueryFullProcessImageNameW(
-                                h_process, 0, exe_path, ctypes.byref(size)
+                            h_process, 0, exe_path, ctypes.byref(size)
                         ):
                             if "aces.exe" in exe_path.value.lower():
                                 self.is_wt_foreground = True
@@ -601,9 +705,9 @@ class OverlayWidget(QWidget):
                     QApplication.quit()
 
         if (
-                not self.is_wt_foreground
-                or not self.server_active
-                or self.signal_lost_time > 0.0
+            not self.is_wt_foreground
+            or not self.server_active
+            or self.signal_lost_time > 0.0
         ):
             self.should_draw = False
             self.flaps_ui.allow_draw = False
@@ -616,8 +720,8 @@ class OverlayWidget(QWidget):
         self.raise_()
 
         if (
-                getattr(self, "current_plane_config", None)
-                and self.target_airspeed is not None
+            getattr(self, "current_plane_config", None)
+            and self.target_airspeed is not None
         ):
             gear_vne = self.current_plane_config.get("gear_vne")
             if self.target_gear < 0.01:
@@ -656,8 +760,8 @@ class OverlayWidget(QWidget):
         )
 
         if (
-                self.target_radio_alt is not None
-                and self.target_radio_alt <= 50.0
+            self.target_radio_alt is not None
+            and self.target_radio_alt <= 50.0
         ):
             self.displayed_radio_alt = self._safe_lerp(
                 self.displayed_radio_alt, self.target_radio_alt, 0.2
@@ -675,23 +779,23 @@ class OverlayWidget(QWidget):
             self.displayed_mach, self.target_mach, 0.2
         )
         self.displayed_trend_spd += (
-                                            self.target_trend_spd - self.displayed_trend_spd
-                                    ) * 0.1
+            self.target_trend_spd - self.displayed_trend_spd
+        ) * 0.1
         self.displayed_trend_alt += (
-                                            self.target_trend_alt - self.displayed_trend_alt
-                                    ) * 0.1
+            self.target_trend_alt - self.displayed_trend_alt
+        ) * 0.1
         self.displayed_throttle_pct = self._safe_lerp(
             self.displayed_throttle_pct, self.target_throttle_pct, 0.2
         )
 
         if (
-                abs(self.displayed_throttle_pct - self.target_throttle_pct)
-                < 0.5
+            abs(self.displayed_throttle_pct - self.target_throttle_pct)
+            < 0.5
         ):
             self.displayed_throttle_pct = self.target_throttle_pct
         if (
-                not self.is_afterburner
-                and 99.0 <= self.displayed_throttle_pct <= 100.0
+            not self.is_afterburner
+            and 99.0 <= self.displayed_throttle_pct <= 100.0
         ):
             self.displayed_throttle_pct = 100.0
 
@@ -773,8 +877,8 @@ class OverlayWidget(QWidget):
         is_stalling = False
         force_solid = False
         if (
-                self.target_aoa is not None
-                and self.target_airspeed is not None
+            self.target_aoa is not None
+            and self.target_airspeed is not None
         ):
             if self.target_aoa >= 22.0 or self.target_aoa <= -30.0:
                 is_stalling = True
@@ -836,6 +940,8 @@ class OverlayWidget(QWidget):
         active_pylons = self.weapon_manager.get_active_pylons(
             selected_weapon_clean
         )
+        raw_pylon_count = self.current_plane_config.get("pylon_count", 13)
+        pylon_count = 13 if raw_pylon_count is None else raw_pylon_count
 
         try:
             try:
@@ -852,6 +958,7 @@ class OverlayWidget(QWidget):
                     self.fuel_time_sec,
                     self.flares,
                     self.chaff,
+                    pylon_count=pylon_count,
                 )
             except TypeError:
                 self.sms_renderer.draw(
